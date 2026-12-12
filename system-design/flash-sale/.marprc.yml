@@ -1,4 +1,5 @@
 theme: default
+engine: ./mermaid-engine.mjs
 size: 16:9
 paginate: true
 style: |

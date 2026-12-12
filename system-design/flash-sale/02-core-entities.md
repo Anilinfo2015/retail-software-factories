@@ -2,62 +2,72 @@
 marp: true
 title: "Flash sale | 02 Core entities"
 header: "Flash sale / 02 Core entities"
-footer: "Practice design | Requirements > Entities > APIs > Design > Deep dives"
 ---
 
-# 2. Core entities
+# 2. Who owns each fact?
 
-Name the records before choosing where to store them.
+| Record | Owner | What it decides |
+| --- | --- | --- |
+| Sale units | Inventory | Is unit 42 free? |
+| Hold | Inventory | Who has it, and until when? |
+| Order | Orders | Is the purchase confirmed? |
+| Payment attempt | Payments | Which charge do we look up? |
 
-| Record | What it means |
-| --- | --- |
-| Sale | Product, price, sale times, fixed stock |
-| Customer | Account and eligibility |
-| Reservation | Who holds a unit, until when, and its status |
-| Order | The purchase and its current status |
-| Payment | Provider reference and the money's status |
+**Checkout ID = hold ID.** A new attempt after expiry gets a new ID.
 
 <!--
-This is not a complete schema exercise. We need shared terms for the APIs
-and design. Reservation and payment cannot be represented by one success flag.
-Inventory owns stock; orders owns purchase status; payments owns provider state.
+The catalog can copy the sale price for display. Inventory records the sale
+price and deadline in the hold at grant; Orders uses that price, never a value
+from the browser. Account identity comes from the existing identity service.
+The numbers identify sale units, not physical serial numbers. Each unit row
+has a state and a version that increases on change. Redis stores copies of
+free (unit, version) tickets; losing Redis cannot erase a promised hold.
+Payments keeps our reference and the provider result; the provider is the
+authority on whether money actually moved. A pending order created from a
+reservation event is not permission to charge someone who hasn't pressed Pay.
 -->
 
 ---
 
-## Why not one "success" field?
+## A unit changes hands in only one place
 
-**Stock held** does not mean **payment completed**.
+| Inventory decision | Free | Held | Assigned |
+| --- | ---: | ---: | ---: |
+| Grant a new hold | −1 | +1 | 0 |
+| Expire that hold | +1 | −1 | 0 |
+| Assign a valid hold to its order | 0 | −1 | +1 |
+| Release after a **definitive** charge failure | +1 | 0 | −1 |
 
-The provider may have charged the customer while our order
-still says "processing."
-
-**Next action:** confirm the existing order, not charge again.
+A successful charge changes payment and order state, **not** the stock
+count. A timeout changes none of the counts.
 
 <!--
-Ask the audience what to do if the payment response is lost.
-The absence of a local success record isn't proof that money didn't move.
-This distinction sets up the fourth deep dive.
+Compute all three counts from the durable unit rows at the same instant, not
+from three unrelated counters. Update the unit, its hold history, and a record
+of the event to send (the outbox) in one inventory transaction.
+Every command names the exact hold ID and expected prior state. A late expiry
+for an old hold cannot touch the same account's new hold. Release of assigned
+stock requires a terminal cancellation: Payments knows the charge cannot
+succeed later and Orders has stopped attempts to charge this purchase.
 -->
 
 ---
 
-## What ties the records together?
+## Follow one interrupted purchase
 
-```text
-Sale + Customer
-      |
-  Reservation --> Order --> Payment reference
-```
+| Inventory says | Payments says | Orders says |
+| --- | --- | --- |
+| Hold H7 assigned to order O7 | Charge C7 succeeded | O7 processing |
 
-Keep the account limit across attempts, not just within one request.
+These records can **temporarily disagree without being wrong**. The
+worker may have crashed after the charge but before confirming O7.
 
-An expired hold allows another attempt. A completed purchase does not.
-
-**Next:** 03 APIs.
+**Repair:** look up C7 and confirm O7. Do not charge again, grant a new
+hold, or let expiry release H7.
 
 <!--
-A second tab should find the existing hold, not reserve another unit.
-The inventory database must enforce the account limit even when request keys
-differ. Explain the exact check in the first deep dive, not a full schema here.
+One order per hold, one effective charge per order. Use different stable
+operation IDs for authorization and charge; retry an operation with its own
+original ID. This is cheaper to reason about than trying to make our database
+and a payment provider commit at precisely the same instant.
 -->
