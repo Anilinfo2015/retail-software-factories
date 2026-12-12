@@ -22,6 +22,7 @@ factory/
 contracts/        Shared API and event contracts between services
 platform/         Shared runtime capabilities such as observability and identity
 infrastructure/   Deployment and environment configuration
+system-design/    Topic-based architecture studies and design tradeoffs
 ```
 
 Each directory under `services/` represents an independently owned microservice,
@@ -29,3 +30,8 @@ not a shared database or a dependency on another service's internal code. Servic
 communicate through versioned APIs or events defined in `contracts/`. The `factory/`
 directories are intended for the agents, workflows, and templates used to build and
 maintain those services, with human review and appropriate security controls.
+
+## System design
+
+Start with the [system design index](system-design/README.md) for topic-based
+architecture studies, beginning with a [flash sale](system-design/flash-sale/01-requirements.md).

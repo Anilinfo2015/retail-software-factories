@@ -1,0 +1,13 @@
+{
+  "name": "flash-sale-system-design-slides",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "marp --input-dir . --output dist/html",
+    "build:pdf": "marp --input-dir . --pdf --output dist/pdf",
+    "preview": "marp --server ."
+  },
+  "devDependencies": {
+    "@marp-team/marp-cli": "4.5.1"
+  }
+}

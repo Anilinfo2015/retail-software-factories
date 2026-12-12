@@ -1,0 +1,15 @@
+theme: default
+size: 16:9
+paginate: true
+style: |
+  section {
+    font-size: 28px;
+    line-height: 1.35;
+    padding: 64px;
+  }
+  h1 { font-size: 42px; }
+  h2 { font-size: 34px; }
+  table { font-size: 24px; }
+  pre { font-size: 23px; }
+  blockquote { font-size: 27px; }
+  header, footer { font-size: 16px; }
