@@ -2,201 +2,258 @@
 marp: true
 title: "Flash sale | 05 Deep dives"
 header: "Flash sale / 05 Deep dives"
-footer: "Practice design | Decision > Tradeoff > Common mistake"
 ---
 
-# 5. Deep dives
+# 5. Four decisions to defend
 
-Four questions worth spending interview time on:
-
-1. Who gets the last unit?
-2. What happens when a hold expires?
-3. Who gets through the waiting room?
-4. Did the timed-out charge go through?
+1. Two buyers see the last unit. Which write settles it?
+2. The bank approves funds before expiry, but we hear late. Who wins?
+3. A million people arrive. How many should enter checkout?
+4. The bank charged Maya but its reply was lost. What happens next?
 
 <!--
-In an interview, choose the most important two or three with the interviewer.
-For teaching, cover all four. Ask each question before revealing the answer.
-Tie choices to correctness, capacity, and recovery rather than product names.
+Choose the two questions that matter most to the interviewer. For each, follow
+one buyer, make the decision, and name the evidence that would change it.
+The four together are a teaching exercise, not four components to add.
 -->
 
 ---
 
-## 1. What stops you selling the last unit twice?
+## 1. Two buyers see the last unit. Which write settles it?
 
-> Inventory lowers stock only if a unit remains and saves the
-> hold in the same database transaction. The first request
-> gets the last unit; the second gets "none available."
-> A second tab finds that account's existing hold.
+> I'd give each sale unit a number. A short Redis Lua script takes one
+> free ticket and remembers the request. That's a candidate, not a hold.
+> Inventory changes unit 42 from FREE to HELD only if its version still
+> matches the ticket. The promise starts when that transaction commits.
 
-**The product-page count never decides who gets stock.**
+| Request | What happens in Inventory | Free / held / assigned |
+| --- | --- | --- |
+| Before | One unit remains | 1 / 0 / 9,999 |
+| Maya wins | Store H7 for Maya and take one | 0 / 1 / 9,999 |
+| Noah gets a stale ticket for 42 | The version check fails; no hold | 0 / 1 / 9,999 |
 
 <!--
-Also ask: what stops one account buying twice?
-Inventory enforces one active or completed allocation per account for this
-sale, even when two requests carry different request keys. If any part of
-the reservation transaction fails, the stock change is undone.
-An expired hold allows a fresh attempt; a completed purchase does not.
+Concretely, the script returns an existing short lease for a repeated request
+or uses SPOP on a free-ticket set and records a lease of (unit, version).
+That operation is atomic inside Redis. In SQL, lock the unit row, check the
+current database time against the sale window, then update WHERE unit=42
+AND state='FREE' AND version=v, increasing its version. Require one affected
+row. Save H7, request key, price, deadline and outbox event in the same commit.
+A unique index on (sale, account) for HELD or ASSIGNED holds makes two tabs
+with different keys safe even on different Redis shards. If the insert
+conflicts, roll back and return the existing hold. A stale Redis candidate
+costs a rejected attempt, not an oversell. Renew an expired hold only with
+a fresh ID. An admitted buyer who lost the reply can use the replay-only lookup
+even during an edge pause. A lookup miss is not permission for a new grant.
 -->
 
 ---
 
-## 1. The tradeoff and the trap
+## 1. When would you split the stock?
 
-**Tradeoff:** one stock record is simple, but updates take turns.
-Limit incoming work before adding complexity.
+One Redis pool can hold all 10,000 tickets. If that pool saturates under
+the **measured** burst, split into ten disjoint pools of 1,000. Keep each
+Lua script's free set and request leases on the same Redis shard.
 
-**Change course if:** load tests show it still cannot keep up.
-Fixed stock pools spread work but can leave stock stuck in another pool.
+**Tradeoff:** More pools spread work but strand stock. Try another
+nonempty pool at most once; don't turn one miss into ten requests.
+If SQL alone meets the admitted load, omit Redis and claim a free row directly.
 
-**Common mistake:** reduce a cache counter, then save the hold
-elsewhere. A failure between those writes leaves stock unaccounted for.
+**Mistake:** Treat an empty shard as a sold-out sale, or assume a Lua
+script on one shard enforces an account limit on every shard.
 
 <!--
-For example, ten fixed pools of 1,000 must still total 10,000.
-One pool may say unavailable while another has units; moving stock must
-not create extra units. The per-account limit must span all pools.
-Two request keys from two tabs also defeat any account limit enforced only
-by the request key. These are reasons not to split stock prematurely.
+Sharding only by product doesn't help when everybody wants the same product.
+Route an account to a stable starting pool; Redis Cluster hash tags can put
+all keys touched by a Lua script in one slot. Per-shard request deduplication
+is a speed optimization, not the global purchase limit. For fungible goods a
+counter is smaller, but numbered tokens make ownership and crash recovery
+inspectable. A seat or unique coupon already has a natural unit ID.
+Redis cannot remove the need for the durable commit in this design; keep it
+only if filtering failed claims or avoiding hot stock-row scans pays for it.
 -->
 
 ---
 
-## 2. Payment arrives just as the hold expires. Who wins?
+## 2. Funds approved at 12:04:58. The hold ends at 12:05.
 
-> Inventory checks the deadline on its own clock.
-> If assigning the unit to the order arrives late, it refuses,
-> even if cleanup has not run. We release the held funds.
-> Expiry and assignment can only change a still-held unit:
-> one wins, never both.
+> I'd promise a stock deadline, not a deadline on the bank's clock.
+> Inventory checks **its** time while deciding whether H7 is still held.
 
-**Example:** funds held at 4:58; assignment arrives at 5:01. Too late.
+| When Inventory decides | Result |
+| --- | --- |
+| 12:04:59 | Assign H7 to O7. Later expiry does nothing. Charging may finish after 12:05. |
+| 12:05:01 | Refuse assignment, even if cleanup is late. Void the funds hold. Never charge. |
 
 <!--
-The five minutes start when the reservation is created.
-The funds hold is not a charge. If assignment succeeded before the deadline,
-normal expiry must not touch the unit while charge processing finishes.
-Cleanup may lag, but that cannot extend the reservation.
+Define the window precisely: assignment requires decision_time < expires_at;
+expiry requires decision_time >= expires_at. Read a current database clock
+after locking the row, not an application timestamp captured before waiting
+for it. Assignment and expiry both require state HELD and change that state
+under the same lock. Expiry returns stock in the same transaction. A retried
+expiry for H7 can neither return a second unit nor expire Maya's later H8.
 -->
 
 ---
 
-## 2. The tradeoff and the trap
+## 2. A five-minute hold isn't free
 
-**Tradeoff:** longer holds help slow payers but keep others waiting.
-Shorter holds recover abandoned stock sooner.
+At **40 successful grants/s**, abandoned five-minute holds could occupy
+**12,000 units**. We only have 10,000. In that case the last free unit
+is held after **250 seconds**, before the first hold expires.
 
-**Change course if:** successful payments usually finish much sooner.
-Use payment-time and abandonment data to choose the window.
+**Tradeoff:** Shorter holds return abandoned stock sooner but can shut out
+buyers waiting on their banking app. Compare completion, late approvals,
+and time spent fully held before asking Product to change the window.
 
-**Common mistake:** cleanup returns the unit, then the late payment's
-failure handler returns it again. Stock now contains an extra unit.
+**Mistake:** Mark a hold expired in SQL, then separately increment a
+Redis counter. A crash or retry can lose a unit or add it twice.
+
+**Instead:** Commit `HELD → FREE` for the unit and its release event
+together. Redis receives the *unit ID and new version*, not “add one.”
 
 <!--
-Five minutes is a business policy, not a magic technical constant.
-Discuss slow banking-app approvals before reducing it.
-Holds created near closing can leave stock unsold if abandoned afterward,
-because we issue no new holds after closing. Product owns that tradeoff.
-Changing a hold's status and returning stock must be one protected operation.
+This is a worst-case thought experiment: 40 grants/s for 300 seconds with
+no completions or early releases. Stock runs out first. During the sale say
+"all reserved; some may return." At closing stop new holds; don't silently
+cut short an existing one. Look at unsuccessful as well as successful payments:
+measuring only those who finished hides buyers the deadline already excluded.
+Index open holds by expiry time and sweep overdue rows in bounded batches.
+Expiry commits H7=EXPIRED, unit 42=FREE at a new version, and a StockReleased
+outbox event together. A worker adds (42, new version) to the Redis free set.
+SADD deduplicates identical tickets; an old event arriving after a later claim
+can't sell unit 42, since SQL rejects the old version. A missed notification
+is retried and a periodic comparison with durable free rows finds lost tickets.
+This needs no atomic write across SQL and Redis. If the bank only authorized a
+late payment, void it. If settlement proves an unexpected charge on an expired
+hold, Payments issues one refund keyed to that charge and alerts; never take
+stock away from the next buyer.
 -->
 
 ---
 
-## 3. What actually reaches checkout during the rush?
+## 3. How many buyers would you admit per second?
 
-> About 16,700 arrivals a second is an average, not our checkout
-> capacity. Cache the product page. Put checkout behind a
-> bounded waiting room with one place per account.
-> Admit buyers based on free stock and measured checkout
-> and payment capacity.
+Suppose a rehearsal supports **150 new holds/s** under the expected
+mix, but our provider contract allows **120 calls/s**. Keep **40 calls/s**
+for retries, lookups, and voids. A successful purchase needs two calls.
 
-**If all stock is held:** pause admission, not recovery.
+```text
+New starts/s <= min(150, (120 - 40) / 2) = 40/s
+```
+
+> I'd start **at most** there, not at 16,700/s. I'd cut issuance if
+> free stock runs out, charges fall behind, or reservation latency rises.
 
 <!--
-Introduce the waiting room into the original diagram:
-Customer -> Cached page / Waiting room -> Checkout -> Inventory / Payments.
-Give clients a server-checked pass and a time to check again.
-Spread status checks so everyone doesn't refresh together.
-If sale time remains and holds may expire, show "none available right now;
-some may come back," rather than claiming everything has been purchased.
+These are illustrative inputs, not measured production limits. The formula
+is a steady-state starting budget assuming one authorization and one charge
+per new buyer. Those calls need not arrive in the same second. Enforce the
+provider's real per-call limit as well; finish charges for existing orders
+before starting more authorizations. Preserve capacity for recovery. If other
+products share the provider quota, use only our agreed share. Cap outstanding
+unexpired passes against available stock; inventory, not the estimate,
+ultimately grants the unit. Count retries as work rather than new shoppers.
 -->
 
 ---
 
-## 3. The tradeoff and the trap
+## 3. Don't move the traffic jam to the waiting room
 
-**Tradeoff:** waiting protects checkout, but an enormous queue
-creates false hope. Tell buyers when their chances are low.
+**One entry per account.** Give the browser a ticket. Serve a cached
+“now admitting through ticket N” update with a suggested next check time.
+Verify the ticket at checkout; only Inventory can grant stock.
 
-**Change course if:** the business wants a lottery for early arrivals,
-rather than an advantage for the fastest connections.
+**Tradeoff:** Cache an “all held” signal at the edge to stop issuing passes.
+Give it a version and a short lifetime: an expired hold can free a unit.
+“All held” is **not** “all sold.” Reopen gradually as units return.
 
-**Common mistake:** assume more servers solve the rush.
-They cannot increase the payment provider's limits or the stock.
+**Mistake:** Let every browser query Orders for its position.
+One million browsers checking every two seconds means 500,000 reads/s.
 
 <!--
-Promise ordering within the recorded queue, not perfect global fairness.
-A lottery changes who gets a chance, but is not a bot defense on its own:
-eligibility and multiple-account controls still matter.
-Cap queue size, reject excess requests clearly, and measure safe admission.
-Scale ahead of a planned sale rather than waiting for new servers at opening.
+Deduplicate joins in the waiting room. Bind signed tickets to account, sale,
+position and validity period; the cutoff determines who may request a pass,
+not whether they own a unit. An old cached cutoff must not bypass a pause:
+check current admission state before accepting new work. Retrying an accepted
+checkout must bypass this gate. Choose a queue service that can absorb the
+measured join burst; caching helps the repeated status reads, not initial
+joins. Strict worldwide arrival order is not our promise. A pre-sale lottery
+is a product alternative if fairness matters more than recorded queue order.
 -->
 
 ---
 
-## 4. The charge request times out. Did we take the money?
+## 4. The provider charged Maya. Its reply was lost.
 
-> Unknown is not failed. We saved a stable payment reference.
-> Keep the order processing and the unit assigned.
-> Check the same payment: charged means confirm the order;
-> definitely failed means cancel and return the unit once.
-> Never create another charge just because a response was lost.
+```mermaid
+sequenceDiagram
+    %% Orders resumes a pending purchase; Payments looks up the original charge rather than charging again.
+    participant P as Payments
+    participant B as Provider
+    P->>B: Charge with key C7
+    B--xP: Charged, reply lost
+    P->>B: After restart, check C7
+    B-->>P: Charge succeeded
+```
 
-**A restart resumes this attempt. It does not start another.**
+**Orders confirms O7 from that result.** It does not start another charge.
 
 <!--
-This question is about charging after stock was assigned to the order.
-The payment provider must recognize repeated charge requests through the
-same reference/key. Look up the original operation first.
-Retry only while the provider guarantees it won't repeat the charge.
-Beyond that guarantee, leave pending for investigation, not a fresh attempt.
+Before calling the provider, Payments saves the intended charge key for O7.
+Before starting the charge, Inventory has already assigned H7 to O7. Normal
+expiry therefore cannot free it while the outcome is unknown. A callback can
+wake the worker, but repeated or out-of-order callbacks cannot undo a verified
+charge. Compare the order, amount, currency and provider reference. Confirm
+the same order and enqueue delivery once; do not capture again.
 -->
 
 ---
 
-## 4. The tradeoff and the trap
+## 4. When is it safe to give the unit back?
 
-**Tradeoff:** uncertain payments tie up units and may cost sales.
-That is safer than a paid customer losing their stock.
+| What the provider can prove | Our next step |
+| --- | --- |
+| Charged | Confirm the original order; retry confirmation if needed. |
+| Terminal failure; no later charge possible | Stop charge attempts, cancel, and return the assigned unit **once**. |
+| Unknown | Keep the unit assigned. Query again; only retry the same charge key within the provider's guarantee. |
 
-**Change course if:** unresolved payments build up. Pause new
-admissions and assign payments on-call to resolve existing ones.
+**Tradeoff:** An unresolved charge may cost a sale. Releasing the unit
+early may cost two buyers their order or their money.
 
-**Common mistake:** treat timeout as failure, release the unit,
-then charge again under a new reference.
+**Mistake:** Turn a timeout into a cancellation and issue a new charge key.
 
 <!--
-If the first charge went through, another buyer may now own the unit.
-The original customer may also be charged twice.
-If charging succeeded but order confirmation failed, repair confirmation.
-Choose an alert deadline, such as fifteen minutes, as an example operational
-policy; agree it with the payments team. Check provider retry-key lifetime.
+"Not found" may mean the original request is still in flight; treat it as
+unknown unless the provider contract says otherwise. Stop automatic charge
+retries before its key retention ends. If a lookup still cannot settle the
+outcome, Payments on-call uses the provider settlement record; do not invent
+a fresh key. For terminal failure, persist the cancel decision so no worker
+can restart the charge, then conditionally release H7 only from ASSIGNED.
+Common mistake: a generic timeout handler cancels the order, returns stock,
+and tells the buyer to pay again. The first charge may still have succeeded.
 -->
 
 ---
 
-## Show how you would prove it
+## What would make you pause the sale?
 
-- Race two requests for the last unit and for the same account.
-- Delay expiry cleanup; send payment just before and after the deadline.
-- Lose payment responses and restart between saved steps.
-- Test the planned admission rate before launch.
-- Check that stock, orders, and provider charges agree.
+| Rehearse this failure | Evidence before resuming new holds |
+| --- | --- |
+| Crash Inventory after a grant, before the reply | Same request returns H7. No second grant; all 10,000 units accounted for. |
+| Delay charge replies while holds expire | No charged order lost its unit. Pending charges remain assigned and can be looked up. |
+| Flood the waiting room | Existing buyers can still pay and check status. Admission stays inside the measured limits. |
 
-**A strong answer explains what happens when the happy path breaks.**
+**Control:** Pause new grants without stopping expiry, status, or payment
+recovery. Reopen in small steps, not all at once.
 
 <!--
-These are proposed acceptance checks, not completed system tests.
-Keep the design practical: the business policy needs an owner, capacity
-needs evidence, and ambiguous money movements need someone to resolve them.
+An invariant mismatch is a hard stop, not an alert to investigate after
+continuing sales. Inventory owns stock reconciliation; Payments matches
+provider settlement to orders; the sale operator controls admission.
+Compare records at a common cutoff and account for in-flight work, not
+independently sampled totals. Watch oldest unresolved charge, queue wait
+and admitted p99. If the provider slows, reduce new work; only ramp up when
+existing work is draining and the provider has headroom. These are launch
+tests and recovery criteria, not claims that a checkout system exists here.
 -->

@@ -5,13 +5,21 @@ These are design proposals, not implemented services.
 
 | Topic | Focus |
 | --- | --- |
-| [Flash sale](flash-sale/01-requirements.md) | Five Marp decks: requirements, records, APIs, design, and four practical deep dives |
+| [Flash sale](flash-sale/01-requirements.md) | A limited-stock reservation and checkout system, from the waiting room to the final charge |
+
+The [architecture deck](flash-sale/04-high-level-design.md) diagrams the four
+layers: CDN and admission, Redis stock selection with a durable SQL hold,
+Kafka-backed order processing, and expiry and repair. The
+[deep dives](flash-sale/05-deep-dives.md) work through the last-unit race, the
+hold deadline, the admission budget, and a lost payment response.
 
 ## Read or teach the flash-sale slides
 
 The five numbered Markdown files are both the reading material and the Marp
-slide sources. Explanations in HTML comments become presenter notes. Use the
-Marp extension in VS Code to preview an individual file, or build all five:
+slide sources. Explanations in HTML comments become presenter notes. GitHub
+renders the Mermaid blocks directly. The local Marp build embeds those same
+diagrams as SVG, so the exported slides don't need an online drawing service.
+Build all five from the repository root:
 
 ```bash
 cd system-design/flash-sale

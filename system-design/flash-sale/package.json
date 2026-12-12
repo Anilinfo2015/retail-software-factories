@@ -8,6 +8,7 @@
     "preview": "marp --server ."
   },
   "devDependencies": {
-    "@marp-team/marp-cli": "4.5.1"
+    "@marp-team/marp-cli": "4.5.1",
+    "beautiful-mermaid": "1.1.3"
   }
 }
